@@ -42,6 +42,11 @@ class Config:
     MODEL_NAME_DEEPSEEK = "ep-20260428174513-qjv4x"
     API_KEY_DEEPSEEK = os.getenv("DEEPSEEK_API_KEY") or "ark-e7f75057-76f3-411e-9823-74bf33df2f32-80ceb"
     
+    # deepseekv4模型配置
+    MODEL_NAME_DEEPSEEKV4 = "deepseekv4"
+    API_URL_DEEPSEEKV4 = "https://sd7mc12r6vuqd8q8dqqp0.apigateway-cn-beijing.volceapi.com/v1/chat/completions"
+    API_KEY_DEEPSEEKV4 = os.getenv("DEEPSEEKV4_API_KEY") or "<API KEY>"
+    
     # glm模型配置
     MODEL_NAME_GLM = "ep-20260428174703-n8t7p"
     API_KEY_GLM = os.getenv("GLM_API_KEY") or "ark-e7f75057-76f3-411e-9823-74bf33df2f32-80ceb"
@@ -77,7 +82,7 @@ class Config:
         
     @classmethod
     def get_output_file(cls, version="ori"):
-        return  f'res_noprob_waihu307/{version}_{cls.OUTPUT_DATE}_{os.path.basename(cls.DATA_PATH)}.jsonl'
+        return  f'res_noprob_waihu307_lz/{version}_{cls.OUTPUT_DATE}_{os.path.basename(cls.DATA_PATH)}.jsonl'
     #f'res_val/batch_test_res_{cls.DATE_VERSION}_{model_name}_{cls.PROMPT_VERSION}_{cls.OUTPUT_DATE}_vllm_batch_2label_xw_fix1_nodesc_add_chain_explain_miss_nostat_reflect_liuzi_thought_lite_tesla_noim2_dy_dcd_score_7day_class4.jsonl'
     #'res_val/batch_test_res_v_1w_Qwen3-8B-sft_v3_20260427-13-20-32_vllm_batch_2label_xw_fix1_nodesc_add_chain_explain_miss_nostat_reflect_liuzi_thought_lite_tesla_noim2_dy_dcd_score_7day_class4.jsonl'#
     #'res/batch_test_res_v_1w_ep-20260209155522-2nm6s_v3_20260422-20-14-51_vllm_batch_2label_xw_fix1_nodesc_add_chain_explain_miss_nostat_reflect_liuzi_thought_lite_tesla_noim2_dy_dcd_score_7day.jsonl'
@@ -1113,6 +1118,56 @@ async def call_api_async_128(session, item, api_url, headers, semaphore, output_
             return False
 
 
+async def call_api_async_deepseekv4(session, item, api_url, headers, semaphore, output_file, pbar, timeout):
+    """异步单次API调用（deepseekv4网关）"""
+    async with semaphore:
+        start_time = time.time()
+
+        payload = {
+            "model": Config.MODEL_NAME_DEEPSEEKV4,
+            "messages": item["messages"],
+            "temperature": 0.6,
+            "max_tokens": Config.MAX_TOKENS,
+        }
+
+        try:
+            async with session.post(api_url, headers=headers, json=payload, timeout=timeout) as response:
+                if response.status != 200:
+                    error_text = await response.text()
+                    print(f"\nAPI请求失败 (HTTP {response.status}): {error_text}")
+                    pbar.update(1)
+                    return False
+
+                result = await response.json()
+                end_time = time.time()
+                time_cost = end_time - start_time
+
+                generated_text = result["choices"][0]["message"]["content"]
+                think = result["choices"][0]["message"].get("reasoning_content", None)
+
+                write_json = {
+                    "device_id": item["device_id"],
+                    "label": item["label"],
+                    "bh_1_json": item["bh_1_json"],
+                    "time_cost": time_cost,
+                    "messages": item["messages"],
+                    "think": think,
+                    "response": generated_text,
+                }
+
+                output_file.write(json.dumps(write_json, ensure_ascii=False) + "\n")
+                output_file.flush()
+
+                pbar.update(1)
+                return True
+
+        except Exception:
+            print(f"\nAPI调用异常: device_id={item['device_id']}")
+            traceback.print_exc()
+            pbar.update(1)
+            return False
+
+
 async def call_api_async_gemini(session, item, model_name, api_key, api_base, semaphore, output_file, pbar, timeout):
     """异步单次API调用（Gemini模型）"""
     async with semaphore:
@@ -1367,6 +1422,15 @@ async def batch_inference_async(batch_data, config, output_file, version):
         task_factory = lambda session, item, semaphore, output_file, pbar: call_api_async(
             session, item, config.MODEL_NAME_DEEPSEEK, api_url, headers, semaphore, output_file, pbar, config.TIMEOUT
         )
+    elif version == "deepseekv4":
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {config.API_KEY_DEEPSEEKV4}",
+        }
+        api_url = config.API_URL_DEEPSEEKV4
+        task_factory = lambda session, item, semaphore, output_file, pbar: call_api_async_deepseekv4(
+            session, item, api_url, headers, semaphore, output_file, pbar, config.TIMEOUT
+        )
     elif version == "glm":
         headers = {
             "Authorization": f"Bearer {config.API_KEY_GLM}",
@@ -1581,6 +1645,9 @@ async def main_async(args):
     elif args.version == "deepseek":
         print(f"  - 模型: {Config.MODEL_NAME_DEEPSEEK}")
         print(f"  - API版本: deepseek")
+    elif args.version == "deepseekv4":
+        print(f"  - 模型: {Config.MODEL_NAME_DEEPSEEKV4}")
+        print(f"  - API版本: deepseekv4")
     elif args.version == "glm":
         print(f"  - 模型: {Config.MODEL_NAME_GLM}")
         print(f"  - API版本: glm")
@@ -1667,7 +1734,7 @@ async def main_async(args):
 def parse_args():
     parser = argparse.ArgumentParser(description="豆包 API 批量推理脚本")
     parser.add_argument('--num_samples', type=int, default=None, help='指定测试的样本数量。不填则跑全量数据。')
-    parser.add_argument("--version", type=str, default="doubao", choices=["doubao", "128", "397", "qwen", "deepseek", "glm", "gemini", "gpt"], help="选择API调用方式：doubao、128、397、qwen、deepseek、glm、gemini 或 gpt")
+    parser.add_argument("--version", type=str, default="doubao", choices=["doubao", "128", "397", "qwen", "deepseek", "deepseekv4", "glm", "gemini", "gpt"], help="选择API调用方式：doubao、128、397、qwen、deepseek、deepseekv4、glm、gemini 或 gpt")
     return parser.parse_args()
 
 if __name__ == "__main__":
